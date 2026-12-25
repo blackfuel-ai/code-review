@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """Triage review findings and emit a merge verdict.
 
-Reads the sticky review comments posted by run_review.py and asks
-a second LLM call to decide whether any findings are merge-blocking.
+Reads the finished report run_review.py wrote and asks a second LLM call to
+decide whether any findings are merge-blocking. Exits nonzero without a
+verdict, so a triage that decided nothing fails the job.
 
 The verdict LLM only sees the review output — it does not re-review
 the code. This separates finding issues from deciding severity.
 
 Required env:
-    GITHUB_REPOSITORY   owner/repo
-    PR_NUMBER           Pull request number
     ANTHROPIC_AUTH_TOKEN  API key for the Anthropic-compatible inference endpoint
     ANTHROPIC_BASE_URL    Base URL (e.g. https://api.fuel1.ai)
     GITHUB_OUTPUT       GitHub Actions output file
@@ -20,6 +19,7 @@ Optional env:
 
 import json
 import os
+import pathlib
 import re
 import subprocess
 import sys
@@ -31,34 +31,8 @@ MODEL = os.environ.get("BF_REVIEW_MODEL", "deepseek-ai/deepseek-v4-flash-0731")
 SENTINEL_APPROVED = "VERDICT: APPROVED"
 SENTINEL_CHANGES = "VERDICT: CHANGES_REQUESTED"
 
-STICKY_MARKER = "<!-- bf-review-code-report -->"
-
-
-def fetch_sticky_comment(repo: str, pr_number: str) -> str:
-    """Fetch the latest sticky review comment body (without marker) from the PR.
-
-    Returns an empty string when no matching comment exists or the API call
-    fails — callers must treat that as "nothing to triage".
-    """
-    try:
-        result = subprocess.run(
-            ["gh", "api", f"repos/{repo}/issues/{pr_number}/comments", "--paginate"],
-            capture_output=True, text=True, check=True,
-        )
-        all_comments = json.loads(result.stdout)
-    except (subprocess.CalledProcessError, json.JSONDecodeError) as e:
-        print(f"Failed to fetch PR comments: {e}", file=sys.stderr)
-        return ""
-
-    matching = sorted(
-        (c for c in all_comments
-         if isinstance(c.get("body"), str) and c["body"].startswith(STICKY_MARKER)),
-        key=lambda c: c.get("created_at", ""),
-    )
-    if not matching:
-        return ""
-    body = matching[-1]["body"]  # latest
-    return body[len(STICKY_MARKER):].lstrip("\n")
+# Written by run_review.py, only for a review that finished.
+REPORT_FILE = "/tmp/claude-review-report.md"
 
 
 def build_verdict_prompt(review_body: str) -> str:
@@ -205,18 +179,7 @@ def detect_verdict(output: str) -> str | None:
 
 
 def main():
-    repo = os.environ["GITHUB_REPOSITORY"]
-    pr_number = os.environ["PR_NUMBER"]
-
-    review_body = fetch_sticky_comment(repo, pr_number)
-    if not review_body:
-        print("No review comments found — blocking merge (no data to triage).", file=sys.stderr)
-        github_output = os.environ.get("GITHUB_OUTPUT", "")
-        if github_output:
-            with open(github_output, "a") as f:
-                f.write("verdict=\n")
-        sys.exit(0)
-
+    review_body = pathlib.Path(REPORT_FILE).read_text()
     prompt = build_verdict_prompt(review_body)
     start_time = time.time()
 
@@ -358,7 +321,12 @@ def main():
             delimiter = f"RATIONALE_{uuid.uuid4().hex}"
             f.write(f"rationale<<{delimiter}\n{rationale}\n{delimiter}\n")
 
-    sys.exit(proc.returncode)
+    if proc.returncode or verdict is None:
+        print(
+            "::error title=No verdict::The triage of the review findings gave no verdict "
+            f"(exit code {proc.returncode}). Nothing was approved; re-run the job."
+        )
+        sys.exit(proc.returncode or 1)
 
 
 if __name__ == "__main__":

@@ -168,8 +168,8 @@ runs:
       id: verdict
       # Requires the review step to have succeeded: a failed review that
       # still emitted a body must never be triaged into an approval.
+      # A triage without a verdict fails the job, so the check is red.
       if: always() && inputs.submit-verdict == 'true' && steps.review.outcome == 'success'
-      continue-on-error: true
       shell: bash
       env:
         ANTHROPIC_AUTH_TOKEN: ${{ inputs.openai-api-key }}
@@ -184,30 +184,17 @@ runs:
         CLAUDE_CODE_MAX_CONTEXT_TOKENS: '600000'
         CLAUDE_CODE_ATTRIBUTION_HEADER: '0'
         BF_REVIEW_MODEL: ${{ inputs.model }}
-        GH_TOKEN: ${{ inputs.github-token }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
       run: python3 "$BF_REVIEW_ACTION_SCRIPTS/run_verdict.py"
 
     - name: Submit PR review
       # Only submit when triage succeeded AND produced a real verdict — a
-      # nonzero-exit triage that still leaked a sentinel must not be submitted,
-      # and an empty verdict means there was nothing to triage.
+      # nonzero-exit triage that still leaked a sentinel must not be submitted.
       if: always() && inputs.submit-verdict == 'true' && steps.verdict.outcome == 'success' && steps.verdict.outputs.verdict != ''
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.approver-token != '' && inputs.approver-token || inputs.github-token }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
-        REPO: ${{ github.repository }}
+        REVIEWED_SHA: ${{ steps.review.outputs.head_sha }}
         VERDICT: ${{ steps.verdict.outputs.verdict }}
         RATIONALE: ${{ steps.verdict.outputs.rationale }}
-      run: |
-        body_file="$(mktemp)"
-        if [[ "$VERDICT" == "approved" ]]; then
-          printf 'Code review passed.\n\n' > "$body_file"
-          [[ -n "$RATIONALE" ]] && printf '%s\n' "$RATIONALE" >> "$body_file"
-          gh pr review "$PR_NUMBER" --repo "$REPO" --approve --body-file "$body_file"
-        else
-          printf 'Code review requested changes.\n\n' > "$body_file"
-          [[ -n "$RATIONALE" ]] && printf '%s\n' "$RATIONALE" >> "$body_file"
-          gh pr review "$PR_NUMBER" --repo "$REPO" --request-changes --body-file "$body_file"
-        fi
+      run: python3 "$BF_REVIEW_ACTION_SCRIPTS/submit_review.py"
