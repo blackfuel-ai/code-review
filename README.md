@@ -66,24 +66,26 @@ Pin to `@v1` for the latest stable release, or to a commit SHA for fully reprodu
 | `model` | no | `deepseek-ai/deepseek-v4-flash-0731` | Model identifier passed to Claude Code (`--model`) against the Anthropic-compatible endpoint. |
 | `openai-base-url` | no | `https://api.fuel1.ai` | Anthropic-compatible base URL. Override to use another provider. |
 | `reviewer-handle` | no | `code-reviewer` | Handle (without `@`) humans can mention in PR comments to leave advisory notes. |
-| `submit-verdict` | no | `true` | When `true`, triage the sticky review into a verdict and submit a formal PR review. Set to `false` for advisory mode (sticky comment only, no merge gating). |
-| `approver-token` | no | — | Optional PAT used only for the `gh pr review` submission. See [the verdict gating note](#a-note-on-verdict-gating). |
+| `submit-verdict` | no | `true` | When `true`, triage the finished report into a verdict and submit a formal PR review. Set to `false` for advisory mode (sticky comment only, no merge gating). |
+| `approver-token` | no | — | Optional PAT used only to submit the PR review. See [the verdict gating note](#a-note-on-verdict-gating). |
 
 ### When the action gives no approval
 
 The action approves only the commit it reviewed, and only when the review is proven finished:
 
-- every persona it started reported, and at least three did;
+- every subagent it started reported, and at least three expert personas did;
 - the review CLI ended without an error;
-- the final report ends with a completion line that is random for each run, and lists its findings or says there are none;
+- the final report ends with a completion line that is random for each run, and lists its findings or says there are none (a dependency review has no such list and no personas);
 - the report was posted, and the triage step reached a verdict;
 - the reviewed commit is still the head of the pull request.
 
 Otherwise the job fails, submits no review, and says why in an error annotation. The sticky comment keeps the last finished report. Re-run the job to get a verdict. Make the job a required status check, so that an approval of an earlier commit cannot stand in for the missing one.
 
+These checks prove that the review ran to its end, not that the model judged the code well.
+
 ### A note on verdict gating
 
-Reviews submitted with the default `GITHUB_TOKEN` **cannot approve PRs the Actions runner authored**, and such approvals do not satisfy branch protection rules. If you want the verdict to gate merges — or simply to show up as a review from a named bot identity — set `approver-token` to a separate PAT. The action uses it only for the final `gh pr review` submission; everything else runs under `github-token`.
+Reviews submitted with the default `GITHUB_TOKEN` **cannot approve PRs the Actions runner authored**, and such approvals do not satisfy branch protection rules. If you want the verdict to gate merges — or simply to show up as a review from a named bot identity — set `approver-token` to a separate PAT. The action uses it only to submit the final PR review; everything else runs under `github-token`.
 
 ## Outputs
 

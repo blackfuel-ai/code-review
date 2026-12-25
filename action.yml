@@ -26,7 +26,7 @@ inputs:
     required: false
     default: 'code-reviewer'
   submit-verdict:
-    description: When `true` (default), triage the sticky review comment into an `approved` / `changes_requested` verdict and submit a formal PR review (`gh pr review`). Set to `false` to post only the sticky review comment (advisory mode — no merge gating).
+    description: When `true` (default), triage the finished review report into an `approved` / `changes_requested` verdict and submit a formal PR review. Set to `false` to post only the sticky review comment (advisory mode — no merge gating).
     required: false
     default: 'true'
   approver-token:

@@ -26,13 +26,15 @@ import sys
 import time
 import uuid
 
+# bf_review_trace is bundled next to this script.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from bf_review_trace import REPORT_FILE  # noqa: E402
+
 MODEL = os.environ.get("BF_REVIEW_MODEL", "deepseek-ai/deepseek-v4-flash-0731")
 
 SENTINEL_APPROVED = "VERDICT: APPROVED"
 SENTINEL_CHANGES = "VERDICT: CHANGES_REQUESTED"
-
-# Written by run_review.py, only for a review that finished.
-REPORT_FILE = "/tmp/claude-review-report.md"
 
 
 def build_verdict_prompt(review_body: str) -> str:

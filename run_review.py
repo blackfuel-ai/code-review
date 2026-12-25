@@ -32,6 +32,7 @@ from typing import NoReturn
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from bf_review_trace import (  # noqa: E402, F401  # _print_progress re-exported for tests
+    REPORT_FILE,
     _print_progress,
     _unwrap_content_blocks,
     build_cmd as _build_review_cli_cmd,
@@ -41,12 +42,14 @@ from bf_review_trace import (  # noqa: E402, F401  # _print_progress re-exported
 MODEL = os.environ.get("BF_REVIEW_MODEL", "deepseek-ai/deepseek-v4-flash-0731")
 OUTPUT_FILE = "/tmp/claude-review-output.txt"
 MESSAGES_FILE = "/tmp/claude-review-messages.json"
-# The finished report, handed to run_verdict.py. It exists only when this run
-# proved its review finished, so the verdict never triages another run's report
-# or a PR comment somebody else wrote.
-REPORT_FILE = "/tmp/claude-review-report.md"
 # The review prompt asks for this many expert personas.
 PERSONA_COUNT = 3
+PERSONA_SKILL = "code-review-persona"
+# A finding as the prompt formats it, or the no-findings line.
+REPORT_LINE = re.compile(
+    r"^\s*[-*] \[[ xX]\] (?:\*\*\[?(?:critical|major|minor|nitpick)\b|no findings)",
+    re.IGNORECASE | re.MULTILINE,
+)
 # Pre-approval allowlist for the review agent (and its persona subagents).
 # With --dangerously-skip-permissions removed, this IS the security boundary:
 # entries here are auto-approved, everything else is denied. Claude Code
@@ -434,14 +437,14 @@ def completion_instructions(marker: str, *, personas: bool) -> str:
 a report without it is discarded, and so is one that ends with anything else."""
 
 
-def _persona_statuses(messages: list) -> list[str]:
-    """Return the final status of every persona the lead started.
+def _subagent_statuses(messages: list) -> list[tuple[bool, str]]:
+    """Return ``(is_persona, final status)`` of every subagent the lead started.
 
-    A persona with no notification is still ``running``. The CLI marks the ones
+    A subagent with no notification is still ``running``. The CLI marks the ones
     it terminated ``stopped``; it reports nothing else about a cut, and exits 0.
     """
     spawned = {
-        block.get("id")
+        block.get("id"): PERSONA_SKILL in json.dumps(block.get("input"))
         for msg in messages
         if msg.get("type") == "assistant" and not msg.get("parent_tool_use_id")
         for block in _unwrap_content_blocks(msg.get("message"))
@@ -457,7 +460,13 @@ def _persona_statuses(messages: list) -> list[str]:
             statuses[msg["tool_use_id"]] = "running"
         elif msg.get("subtype") == "task_notification":
             statuses[msg["tool_use_id"]] = msg.get("status") or "unknown"
-    return list(statuses.values())
+    # The lead may paraphrase the instruction, so a subagent that ran the persona
+    # skill itself counts too.
+    for msg in messages:
+        parent = msg.get("parent_tool_use_id")
+        if parent in spawned and msg.get("type") == "assistant":
+            spawned[parent] |= PERSONA_SKILL in json.dumps(msg.get("message"))
+    return [(spawned[tool_use_id], status) for tool_use_id, status in statuses.items()]
 
 
 def extract_finished_report(
@@ -481,14 +490,14 @@ def extract_finished_report(
         )
 
     if personas:
-        statuses = _persona_statuses(messages)
-        cut = [s for s in statuses if s not in ("completed", "failed")]
+        statuses = _subagent_statuses(messages)
+        cut = [s for _, s in statuses if s not in ("completed", "failed")]
         if cut:
             raise ReviewIncompleteError(
-                f"{len(cut)} of {len(statuses)} personas were cut off before "
+                f"{len(cut)} of {len(statuses)} subagents were cut off before "
                 f"they reported ({', '.join(sorted(cut))})"
             )
-        completed = statuses.count("completed")
+        completed = statuses.count((True, "completed"))
         if completed < PERSONA_COUNT:
             raise ReviewIncompleteError(
                 f"{completed} personas finished, the review needs {PERSONA_COUNT}"
@@ -501,7 +510,7 @@ def extract_finished_report(
             f"not a finished report. It ends: {text[-300:]!r}"
         )
     body = body.strip()
-    if personas and not re.search(r"^\s*[-*] \[[ xX]\] \S", body, re.MULTILINE):
+    if personas and not REPORT_LINE.search(body):
         raise ReviewIncompleteError("the report has neither a finding nor a no-findings line")
     if not body:
         raise ReviewIncompleteError("the report is empty")

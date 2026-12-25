@@ -49,7 +49,7 @@ FINDING = "- [ ] **[Major] app.py:3 Lost write** _(Correctness)_: the flush is s
 NO_FINDINGS = "- [x] No findings."
 
 
-def persona(i, status="completed"):
+def persona(i, status="completed", prompt="Security lens. Run `/code-review-persona`."):
     """The messages one persona leaves in the stream; status None is still running."""
     tool_id = f"toolu_{i}"
     out = [
@@ -57,7 +57,7 @@ def persona(i, status="completed"):
             "type": "assistant",
             "parent_tool_use_id": None,
             "message": {"type": "message", "content": [
-                {"type": "tool_use", "id": tool_id, "name": "Agent", "input": {}}
+                {"type": "tool_use", "id": tool_id, "name": "Agent", "input": {"prompt": prompt}}
             ]},
         },
         {"type": "system", "subtype": "task_started", "task_id": f"t{i}", "tool_use_id": tool_id},
@@ -117,6 +117,7 @@ def run_action(tmp_path):
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "FAKE_DIR": str(tmp_path), "FAKE_EXIT": str(exit_code), "FAKE_TRIAGE": triage,
             "FAKE_PR_HEAD": pr_head or head, "FAKE_POST_FAILS": "1" if post_fails else "",
+            "RUNNER_TEMP": str(tmp_path),
             "GITHUB_REPOSITORY": "o/r", "PR_NUMBER": "7", "PR_AUTHOR": author,
             "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": "",
         }
@@ -168,7 +169,7 @@ class TestUnfinishedReviewIsNotApproved:
         out = run_action(
             persona(1) + persona(2) + persona(3, status) + result(f"{FINDING}\n\n@MARKER@")
         )
-        assert_refused(out, "1 of 3 personas")
+        assert_refused(out, "1 of 3 subagents")
         assert out.posted == []
 
     def test_failed_persona_that_was_not_replaced(self, run_action):
@@ -179,6 +180,29 @@ class TestUnfinishedReviewIsNotApproved:
 
     def test_no_persona_ran(self, run_action):
         assert_refused(run_action(result(f"{NO_FINDINGS}\n@MARKER@")), "0 personas finished")
+
+    def test_helper_agent_does_not_count_as_a_persona(self, run_action):
+        helper = persona(3, prompt="Look up the callers of f().")
+        out = run_action(persona(1) + persona(2) + helper + result(f"{NO_FINDINGS}\n@MARKER@"))
+        assert_refused(out, "2 personas finished")
+
+    def test_persona_known_by_the_skill_it_runs(self, run_action):
+        """The lead may paraphrase the instruction; the persona still runs the skill."""
+        third = persona(3, prompt="You are the security expert.")
+        third.insert(1, {
+            "type": "assistant",
+            "parent_tool_use_id": "toolu_3",
+            "message": {"type": "message", "content": [
+                {"type": "tool_use", "id": "toolu_n", "name": "Skill",
+                 "input": {"skill": "code-review-persona"}}
+            ]},
+        })
+        out = run_action(persona(1) + persona(2) + third + result(f"{NO_FINDINGS}\n@MARKER@"))
+        assert [r["event"] for r in out.reviews] == ["APPROVE"]
+
+    def test_quoted_checkbox_is_not_a_report(self, run_action):
+        out = run_action(THREE_DONE + result("The format is:\n- [ ] example\n@MARKER@"))
+        assert_refused(out, "neither a finding nor")
 
     def test_empty_report(self, run_action):
         assert_refused(run_action(THREE_DONE + result("@MARKER@")), "neither a finding nor")
@@ -238,6 +262,10 @@ class TestVerdictIsBoundToTheReview:
         assert out.red
         assert out.reviews == []
         assert "::error" in out.log
+
+    def test_report_stays_in_the_runner_directory_of_the_job(self, run_action, tmp_path):
+        run_action(THREE_DONE + result(f"{FINDING}\n@MARKER@"))
+        assert FINDING in (tmp_path / "bf-review-report.md").read_text()
 
     def test_no_approval_when_the_head_moved(self, run_action):
         out = run_action(THREE_DONE + result(f"{NO_FINDINGS}\n@MARKER@"), pr_head="f" * 40)
