@@ -130,6 +130,9 @@ runs:
         CLAUDE_CODE_SUBAGENT_MODEL: ${{ inputs.model }}
         # Leaner prompts and higher prompt-cache hit rates
         ENABLE_TOOL_SEARCH: 'true'
+        # Personas run in the foreground, still in parallel. The CLI stops
+        # background subagents 600 s after the lead goes idle.
+        CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1'
         CLAUDE_CODE_MAX_CONTEXT_TOKENS: '600000'
         CLAUDE_CODE_ATTRIBUTION_HEADER: '0'
         BF_REVIEW_MODEL: ${{ inputs.model }}

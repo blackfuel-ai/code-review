@@ -10,20 +10,27 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
 
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 FAKE_CLAUDE = """#!{python}
-import json, os, re, sys
+import json, os, re, subprocess, sys, time
 prompt = sys.stdin.read()
 if "deciding whether a pull request is safe to merge" in prompt:
     open(os.environ["FAKE_DIR"] + "/triaged", "w").write(prompt)
     print(json.dumps({{"type": "result", "subtype": "success", "result": os.environ["FAKE_TRIAGE"]}}))
     sys.exit(0)
 marker = re.search(r"===REVIEW-COMPLETE-[0-9a-f]+===", prompt).group(0)
-print(open(os.environ["FAKE_DIR"] + "/stream").read().replace("@MARKER@", marker))
+print(open(os.environ["FAKE_DIR"] + "/stream").read().replace("@MARKER@", marker), flush=True)
+if os.environ["FAKE_HANGS"]:
+    # A tool process that inherits stdout keeps the pipe open after its parent dies.
+    subprocess.Popen(
+        ["sleep", "30"], stderr=subprocess.DEVNULL, start_new_session=os.environ["FAKE_HANGS"] == "detached"
+    )
+    time.sleep(30)
 sys.exit(int(os.environ["FAKE_EXIT"]))
 """
 
@@ -108,7 +115,7 @@ def run_action(tmp_path):
     ).stdout.strip()
 
     def run(messages, *, exit_code=0, triage="Fine.\nVERDICT: APPROVED", pr_head=None,
-            author="dev", post_fails=False):
+            author="dev", post_fails=False, hangs=""):
         (tmp_path / "stream").write_text("\n".join(json.dumps(m) for m in messages))
         output = tmp_path / "output"
         output.write_text("")
@@ -118,6 +125,8 @@ def run_action(tmp_path):
             "FAKE_DIR": str(tmp_path), "FAKE_EXIT": str(exit_code), "FAKE_TRIAGE": triage,
             "FAKE_PR_HEAD": pr_head or head, "FAKE_POST_FAILS": "1" if post_fails else "",
             "RUNNER_TEMP": str(tmp_path),
+            "FAKE_HANGS": hangs,
+            "BF_REVIEW_TIMEOUT_SECONDS": "2" if hangs else "60",
             "GITHUB_REPOSITORY": "o/r", "PR_NUMBER": "7", "PR_AUTHOR": author,
             "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": "",
         }
@@ -186,14 +195,27 @@ class TestUnfinishedReviewIsNotApproved:
         out = run_action(persona(1) + persona(2) + helper + result(f"{NO_FINDINGS}\n@MARKER@"))
         assert_refused(out, "2 personas finished")
 
+    @pytest.mark.parametrize("hangs", ["in the group", "detached"])
+    def test_review_over_the_time_limit(self, run_action, hangs):
+        """Refused even when the report was already out: the run never ended.
+
+        A detached tool process survives the kill and still holds stdout open.
+        """
+        started = time.monotonic()
+        out = run_action(THREE_DONE + result(f"{NO_FINDINGS}\n@MARKER@"), hangs=hangs)
+        assert time.monotonic() - started < 15
+        assert_refused(out, "time limit")
+        assert out.posted == []
+
     def test_cut_helper_agent_refuses_too(self, run_action):
         helper = persona(4, "stopped", prompt="Look up the callers of f().")
         out = run_action(THREE_DONE + helper + result(f"{NO_FINDINGS}\n@MARKER@"))
         assert_refused(out, "1 of 4 subagents")
 
-    def test_a_person_named_like_renovate_gets_the_full_review(self, run_action):
-        """The dependency path needs no persona, so only a bot account may take it."""
-        out = run_action(result("Compatible\n@MARKER@"), author="renovate-fan")
+    @pytest.mark.parametrize("author", ["renovate-fan", "mega-renovate[bot]", "renovate"])
+    def test_only_renovate_itself_takes_the_dependency_path(self, run_action, author):
+        """That path needs no persona, so a similar name must not reach it."""
+        out = run_action(result("Compatible\n@MARKER@"), author=author)
         assert_refused(out, "0 personas finished")
 
     def test_persona_known_by_the_skill_it_runs(self, run_action):
@@ -282,6 +304,12 @@ class TestVerdictIsBoundToTheReview:
         assert out.red
         assert out.reviews == []
         assert "::error" in out.log
+
+    def test_action_keeps_the_personas_in_the_foreground(self):
+        """The CLI stops background subagents 600 s after the lead goes idle."""
+        action = (ROOT / "action.yml").read_text()
+        review_step = action.split("- name: Run Code Review")[1].split("- name:")[0]
+        assert "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1'" in review_step
 
     def test_action_lets_a_failed_triage_fail_the_job(self):
         action = (ROOT / "action.yml").read_text()
