@@ -27,7 +27,9 @@ marker = re.search(r"===REVIEW-COMPLETE-[0-9a-f]+===", prompt).group(0)
 print(open(os.environ["FAKE_DIR"] + "/stream").read().replace("@MARKER@", marker), flush=True)
 if os.environ["FAKE_HANGS"]:
     # A tool process that inherits stdout keeps the pipe open after its parent dies.
-    subprocess.Popen(["sleep", "30"])
+    subprocess.Popen(
+        ["sleep", "30"], stderr=subprocess.DEVNULL, start_new_session=os.environ["FAKE_HANGS"] == "detached"
+    )
     time.sleep(30)
 sys.exit(int(os.environ["FAKE_EXIT"]))
 """
@@ -113,7 +115,7 @@ def run_action(tmp_path):
     ).stdout.strip()
 
     def run(messages, *, exit_code=0, triage="Fine.\nVERDICT: APPROVED", pr_head=None,
-            author="dev", post_fails=False, hangs=False):
+            author="dev", post_fails=False, hangs=""):
         (tmp_path / "stream").write_text("\n".join(json.dumps(m) for m in messages))
         output = tmp_path / "output"
         output.write_text("")
@@ -123,7 +125,7 @@ def run_action(tmp_path):
             "FAKE_DIR": str(tmp_path), "FAKE_EXIT": str(exit_code), "FAKE_TRIAGE": triage,
             "FAKE_PR_HEAD": pr_head or head, "FAKE_POST_FAILS": "1" if post_fails else "",
             "RUNNER_TEMP": str(tmp_path),
-            "FAKE_HANGS": "1" if hangs else "",
+            "FAKE_HANGS": hangs,
             "BF_REVIEW_TIMEOUT_SECONDS": "2" if hangs else "60",
             "GITHUB_REPOSITORY": "o/r", "PR_NUMBER": "7", "PR_AUTHOR": author,
             "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": "",
@@ -193,10 +195,14 @@ class TestUnfinishedReviewIsNotApproved:
         out = run_action(persona(1) + persona(2) + helper + result(f"{NO_FINDINGS}\n@MARKER@"))
         assert_refused(out, "2 personas finished")
 
-    def test_review_over_the_time_limit(self, run_action):
-        """Refused even when the report was already out: the run never ended."""
+    @pytest.mark.parametrize("hangs", ["in the group", "detached"])
+    def test_review_over_the_time_limit(self, run_action, hangs):
+        """Refused even when the report was already out: the run never ended.
+
+        A detached tool process survives the kill and still holds stdout open.
+        """
         started = time.monotonic()
-        out = run_action(THREE_DONE + result(f"{NO_FINDINGS}\n@MARKER@"), hangs=True)
+        out = run_action(THREE_DONE + result(f"{NO_FINDINGS}\n@MARKER@"), hangs=hangs)
         assert time.monotonic() - started < 15
         assert_refused(out, "time limit")
         assert out.posted == []

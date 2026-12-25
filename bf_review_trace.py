@@ -12,10 +12,11 @@ import contextlib
 import json
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
-import threading
+import tempfile
 import time
 
 DEFAULT_MAX_RESULT_CHARS = 2000
@@ -110,8 +111,9 @@ def run_review_cli(
       * messages_path  — JSON list of parsed stream-json messages
       * output_path    — raw stdout (one line per turn)
 
-    A run that reaches ``timeout_seconds`` is killed, with every process it
-    started in its group: one of them could hold stdout open.
+    A run that reaches ``timeout_seconds`` is killed with its process group. A
+    process that left the group may still hold stdout open, so the read has the
+    deadline too and never waits for the end of the stream alone.
 
     Returns ``(returncode, duration_seconds, messages, timed_out)``.
     """
@@ -122,33 +124,24 @@ def run_review_cli(
     messages: list = []
     raw_lines: list[str] = []
 
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=sys.stderr,
-        text=True,
-        start_new_session=True,
-    )
-    assert proc.stdin is not None and proc.stdout is not None
-    timed_out = threading.Event()
+    # A file rather than a pipe: a CLI that does not read its prompt cannot block the write.
+    with tempfile.TemporaryFile("w+", encoding="utf-8") as prompt_file:
+        prompt_file.write(prompt)
+        prompt_file.seek(0)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=prompt_file,
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr,
+            start_new_session=True,
+        )
+    assert proc.stdout is not None
+    deadline = time.monotonic() + timeout_seconds
 
-    def stop() -> None:
-        timed_out.set()
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
-
-    timer = threading.Timer(timeout_seconds, stop)
-    timer.daemon = True
-    timer.start()
-
-    proc.stdin.write(prompt)
-    proc.stdin.close()
-
-    for line in proc.stdout:
-        line = line.rstrip("\n")
+    def take(raw: bytes) -> None:
+        line = raw.decode("utf-8", errors="replace").rstrip("\r")
         if not line:
-            continue
+            return
         raw_lines.append(line)
         try:
             msg = json.loads(line)
@@ -157,8 +150,31 @@ def run_review_cli(
         except json.JSONDecodeError:
             print(line, file=sys.stderr)
 
-    proc.wait()
-    timer.cancel()
+    pending = b""
+    timed_out = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
+            timed_out = True
+            break
+        chunk = os.read(proc.stdout.fileno(), 65536)
+        if not chunk:
+            break
+        *lines, pending = (pending + chunk).split(b"\n")
+        for raw in lines:
+            take(raw)
+    take(pending)
+
+    if not timed_out:
+        try:
+            proc.wait(max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+    if timed_out:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+    proc.stdout.close()
     duration = int(time.time() - start_time)
 
     with open(messages_path, "w") as f:
@@ -170,7 +186,7 @@ def run_review_cli(
         f"Review CLI run completed in {duration}s, {len(messages)} messages",
         file=sys.stderr,
     )
-    return proc.returncode, duration, messages, timed_out.is_set()
+    return proc.returncode, duration, messages, timed_out
 
 
 # ---------------------------------------------------------------------------
