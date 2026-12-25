@@ -8,11 +8,14 @@ raw log tail.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 DEFAULT_MAX_RESULT_CHARS = 2000
@@ -98,7 +101,8 @@ def run_review_cli(
     output_path: str,
     mcp_config: str = "",
     add_dir: str = "",
-) -> tuple[int, int, list]:
+    timeout_seconds: float,
+) -> tuple[int, int, list, bool]:
     """Run the review CLI with stream-json capture.
 
     Streams stdout, parses each line as a JSON message, prints progress to
@@ -106,7 +110,10 @@ def run_review_cli(
       * messages_path  — JSON list of parsed stream-json messages
       * output_path    — raw stdout (one line per turn)
 
-    Returns ``(returncode, duration_seconds, messages)``.
+    A run that reaches ``timeout_seconds`` is killed, with every process it
+    started in its group: one of them could hold stdout open.
+
+    Returns ``(returncode, duration_seconds, messages, timed_out)``.
     """
     cmd = build_cmd(model, allowed_tools, mcp_config=mcp_config, add_dir=add_dir)
     print(f"Starting review CLI with model {model}", file=sys.stderr)
@@ -121,8 +128,20 @@ def run_review_cli(
         stdout=subprocess.PIPE,
         stderr=sys.stderr,
         text=True,
+        start_new_session=True,
     )
     assert proc.stdin is not None and proc.stdout is not None
+    timed_out = threading.Event()
+
+    def stop() -> None:
+        timed_out.set()
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+
+    timer = threading.Timer(timeout_seconds, stop)
+    timer.daemon = True
+    timer.start()
+
     proc.stdin.write(prompt)
     proc.stdin.close()
 
@@ -139,6 +158,7 @@ def run_review_cli(
             print(line, file=sys.stderr)
 
     proc.wait()
+    timer.cancel()
     duration = int(time.time() - start_time)
 
     with open(messages_path, "w") as f:
@@ -150,7 +170,7 @@ def run_review_cli(
         f"Review CLI run completed in {duration}s, {len(messages)} messages",
         file=sys.stderr,
     )
-    return proc.returncode, duration, messages
+    return proc.returncode, duration, messages, timed_out.is_set()
 
 
 # ---------------------------------------------------------------------------

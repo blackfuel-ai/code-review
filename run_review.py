@@ -44,6 +44,9 @@ OUTPUT_FILE = "/tmp/claude-review-output.txt"
 MESSAGES_FILE = "/tmp/claude-review-messages.json"
 # The review prompt asks for this many expert personas.
 PERSONA_COUNT = 3
+# A composite action's steps cannot set timeout-minutes, so the script holds the
+# limit itself. The variable exists for the tests.
+REVIEW_TIMEOUT_SECONDS = float(os.environ.get("BF_REVIEW_TIMEOUT_SECONDS", 90 * 60))
 PERSONA_SKILL = "code-review-persona"
 # A finding as the prompt formats it, or the no-findings line.
 REPORT_LINE = re.compile(
@@ -376,11 +379,10 @@ def _fetch_previous_sticky(repo: str, pr_number: str, marker: str) -> str:
 def is_renovate_pr() -> bool:
     """Whether a Renovate bot opened the pull request.
 
-    That path needs no persona, so a login that merely contains the name must not
-    take it. GitHub reserves the ``[bot]`` suffix for apps.
+    That path needs no persona, so only the exact login of the Renovate app takes
+    it. GitHub reserves the ``[bot]`` suffix for apps.
     """
-    author = os.environ["PR_AUTHOR"].lower()
-    return "renovate" in author and author.endswith("[bot]")
+    return os.environ["PR_AUTHOR"] == "renovate[bot]"
 
 
 def build_prompt() -> str:
@@ -607,12 +609,13 @@ def main():
     marker = new_completion_marker()
     prompt = build_prompt() + completion_instructions(marker, personas=personas)
 
-    returncode, duration, messages = run_review_cli(
+    returncode, duration, messages, timed_out = run_review_cli(
         prompt,
         model=MODEL,
         allowed_tools=ALLOWED_TOOLS,
         messages_path=MESSAGES_FILE,
         output_path=OUTPUT_FILE,
+        timeout_seconds=REVIEW_TIMEOUT_SECONDS,
     )
 
     print(f"Review completed in {duration}s, {len(messages)} messages", file=sys.stderr)
@@ -621,6 +624,12 @@ def main():
     if github_output:
         with open(github_output, "a") as f:
             f.write(f"duration={duration}\nhead_sha={head_sha}\n")
+
+    if timed_out:
+        fail_step(
+            f"No verdict for {head_sha[:10]}: the review reached its time limit of "
+            f"{REVIEW_TIMEOUT_SECONDS / 60:g} minutes and was stopped"
+        )
 
     # Fail hard on anything but a finished review: the verdict step must have
     # nothing to triage, and the sticky comment keeps the last finished report.

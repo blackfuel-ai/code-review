@@ -54,7 +54,7 @@ Pin to `@v1` for the latest stable release, or to a commit SHA for fully reprodu
 2. **Personas** — spawns three expert subagents (e.g. security, performance, API design) on top of a senior-architect base prompt, consolidates their findings.
 3. **Sticky comment** — posts (or updates) one review comment per PR with a checkbox-formatted finding list. Re-runs PATCH the same comment instead of stacking.
 4. **Reviewer notes** — humans can `@<reviewer-handle>` in PR comments to leave advisory notes that get fed into the next review pass (advisory only — they cannot override findings).
-5. **Renovate-aware** — detects PRs opened by a Renovate app (a `[bot]` login) and switches to a release-notes / breaking-change analysis prompt instead.
+5. **Renovate-aware** — detects PRs opened by the Renovate app (`renovate[bot]`) and switches to a release-notes / breaking-change analysis prompt instead.
 6. **Verdict triage** — a separate step reads the finished report and decides whether unfixed findings are production-critical enough to block the merge.
 
 ## Inputs
@@ -74,7 +74,7 @@ Pin to `@v1` for the latest stable release, or to a commit SHA for fully reprodu
 The action approves only the commit it reviewed, and only when the review is proven finished:
 
 - every subagent it started reported, and at least three expert personas did;
-- the review CLI ended without an error;
+- the review CLI ended without an error, within 90 minutes;
 - the final report ends with a completion line that is random for each run, and lists its findings or says there are none (a dependency review has no such list and no personas);
 - the report was posted, and the triage step reached a verdict;
 - the reviewed commit is still the head of the pull request.
