@@ -54,8 +54,8 @@ Pin to `@v1` for the latest stable release, or to a commit SHA for fully reprodu
 2. **Personas** — spawns three expert subagents (e.g. security, performance, API design) on top of a senior-architect base prompt, consolidates their findings.
 3. **Sticky comment** — posts (or updates) one review comment per PR with a checkbox-formatted finding list. Re-runs PATCH the same comment instead of stacking.
 4. **Reviewer notes** — humans can `@<reviewer-handle>` in PR comments to leave advisory notes that get fed into the next review pass (advisory only — they cannot override findings).
-5. **Renovate-aware** — detects Renovate-authored PRs and switches to a release-notes / breaking-change analysis prompt instead.
-6. **Verdict triage** — a separate step reads the sticky comment and decides whether unfixed findings are production-critical enough to block the merge.
+5. **Renovate-aware** — detects PRs opened by a Renovate app (a `[bot]` login) and switches to a release-notes / breaking-change analysis prompt instead.
+6. **Verdict triage** — a separate step reads the finished report and decides whether unfixed findings are production-critical enough to block the merge.
 
 ## Inputs
 
@@ -66,12 +66,26 @@ Pin to `@v1` for the latest stable release, or to a commit SHA for fully reprodu
 | `model` | no | `deepseek-ai/deepseek-v4-flash-0731` | Model identifier passed to Claude Code (`--model`) against the Anthropic-compatible endpoint. |
 | `openai-base-url` | no | `https://api.fuel1.ai` | Anthropic-compatible base URL. Override to use another provider. |
 | `reviewer-handle` | no | `code-reviewer` | Handle (without `@`) humans can mention in PR comments to leave advisory notes. |
-| `submit-verdict` | no | `true` | When `true`, triage the sticky review into a verdict and submit a formal PR review. Set to `false` for advisory mode (sticky comment only, no merge gating). |
-| `approver-token` | no | — | Optional PAT used only for the `gh pr review` submission. See [the verdict gating note](#a-note-on-verdict-gating). |
+| `submit-verdict` | no | `true` | When `true`, triage the finished report into a verdict and submit a formal PR review. Set to `false` for advisory mode (sticky comment only, no merge gating). |
+| `approver-token` | no | — | Optional PAT used only to submit the PR review. See [the verdict gating note](#a-note-on-verdict-gating). |
+
+### When the action gives no approval
+
+The action approves only the commit it reviewed, and only when the review is proven finished:
+
+- every subagent it started reported, and at least three expert personas did;
+- the review CLI ended without an error;
+- the final report ends with a completion line that is random for each run, and lists its findings or says there are none (a dependency review has no such list and no personas);
+- the report was posted, and the triage step reached a verdict;
+- the reviewed commit is still the head of the pull request.
+
+Otherwise the job fails, submits no review, and says why in an error annotation. The sticky comment keeps the last finished report. Re-run the job to get a verdict. Make the job a required status check, so that an approval of an earlier commit cannot stand in for the missing one.
+
+These checks prove that the review ran to its end, not that the model judged the code well.
 
 ### A note on verdict gating
 
-Reviews submitted with the default `GITHUB_TOKEN` **cannot approve PRs the Actions runner authored**, and such approvals do not satisfy branch protection rules. If you want the verdict to gate merges — or simply to show up as a review from a named bot identity — set `approver-token` to a separate PAT. The action uses it only for the final `gh pr review` submission; everything else runs under `github-token`.
+Reviews submitted with the default `GITHUB_TOKEN` **cannot approve PRs the Actions runner authored**, and such approvals do not satisfy branch protection rules. If you want the verdict to gate merges — or simply to show up as a review from a named bot identity — set `approver-token` to a separate PAT. The action uses it only to submit the final PR review; everything else runs under `github-token`.
 
 ## Outputs
 
@@ -94,7 +108,7 @@ permissions:
 
 ## How the sticky comment works
 
-Every review run looks for a comment whose body starts with `<!-- bf-review-code-report -->`. If found, it PATCHes that comment in place; otherwise it creates a new one. Duplicate markers (from a botched prior run) are reconciled by keeping the oldest and deleting the rest. The same marker is what `run_verdict.py` reads when triaging.
+Every review run looks for a comment whose body starts with `<!-- bf-review-code-report -->`. If found, it PATCHes that comment in place; otherwise it creates a new one. Duplicate markers (from a botched prior run) are reconciled by keeping the oldest and deleting the rest.
 
 Each sticky comment ends with a footer linking to the [assess-pr-comments runbook](skills/assess-pr-comments/SKILL.md) so a triaging agent or human can load it as a Claude Code skill and walk every reviewer's findings (CodeRabbit, Claude Code, bf-review, humans) into the sticky comment as resolved.
 
@@ -121,6 +135,7 @@ action.yml               # Composite action: review + sticky comment + verdict +
 run_review.py            # Runs the review and posts the sticky comment
 format_summary.py        # Posts a rich Job Summary after the run
 run_verdict.py           # Triage step that emits approved/changes_requested
+submit_review.py         # Submits the verdict as a PR review of the reviewed commit
 fetch_reply_comments.py  # Pre-step: collect @<handle> notes from the PR
 bf_review_trace.py       # Stream-json capture + Job Summary helpers
 skills/                  # Skills bundled into .claude/skills/ at runtime

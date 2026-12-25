@@ -22,15 +22,19 @@ Optional env:
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import uuid
+from typing import NoReturn
 
 # bf_review_trace is bundled next to this script.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from bf_review_trace import (  # noqa: E402, F401  # _print_progress re-exported for tests
+    REPORT_FILE,
     _print_progress,
+    _unwrap_content_blocks,
     build_cmd as _build_review_cli_cmd,
     run_review_cli,
 )
@@ -38,6 +42,14 @@ from bf_review_trace import (  # noqa: E402, F401  # _print_progress re-exported
 MODEL = os.environ.get("BF_REVIEW_MODEL", "deepseek-ai/deepseek-v4-flash-0731")
 OUTPUT_FILE = "/tmp/claude-review-output.txt"
 MESSAGES_FILE = "/tmp/claude-review-messages.json"
+# The review prompt asks for this many expert personas.
+PERSONA_COUNT = 3
+PERSONA_SKILL = "code-review-persona"
+# A finding as the prompt formats it, or the no-findings line.
+REPORT_LINE = re.compile(
+    r"^\s*[-*] \[[ xX]\] (?:\*\*\[?(?:critical|major|minor|nitpick)\b|no findings)",
+    re.IGNORECASE | re.MULTILINE,
+)
 # Pre-approval allowlist for the review agent (and its persona subagents).
 # With --dangerously-skip-permissions removed, this IS the security boundary:
 # entries here are auto-approved, everything else is denied. Claude Code
@@ -361,12 +373,21 @@ def _fetch_previous_sticky(repo: str, pr_number: str, marker: str) -> str:
     return body[len(marker):].lstrip("\n")
 
 
+def is_renovate_pr() -> bool:
+    """Whether a Renovate bot opened the pull request.
+
+    That path needs no persona, so a login that merely contains the name must not
+    take it. GitHub reserves the ``[bot]`` suffix for apps.
+    """
+    author = os.environ["PR_AUTHOR"].lower()
+    return "renovate" in author and author.endswith("[bot]")
+
+
 def build_prompt() -> str:
     repo = os.environ["GITHUB_REPOSITORY"]
     pr_number = os.environ["PR_NUMBER"]
-    pr_author = os.environ["PR_AUTHOR"]
 
-    if "renovate" in pr_author.lower():
+    if is_renovate_pr():
         return build_renovate_prompt(repo, pr_number)
 
     previous_review = _fetch_previous_sticky(repo, pr_number, STICKY_MARKER)
@@ -387,37 +408,126 @@ def build_prompt() -> str:
     return build_code_prompt(repo, pr_number, previous_review, reviewer_notes)
 
 
-def _extract_review_body(messages: list) -> str:
-    """Extract the final review markdown from the review CLI messages.
+class ReviewIncompleteError(RuntimeError):
+    """The run did not prove that it finished reviewing the pull request."""
 
-    Prefers the top-level `result` field on the terminal result message.
-    Falls back to the last non-empty assistant text block if the result
-    field is missing.
+
+def new_completion_marker() -> str:
+    """Mint the line that closes a finished report.
+
+    Random per run, so neither the diff under review nor an earlier report can
+    supply it.
     """
-    for msg in reversed(messages):
-        if msg.get("type") == "result":
-            result = msg.get("result")
-            if isinstance(result, str) and result.strip():
-                return result.strip()
-            break
+    return f"===REVIEW-COMPLETE-{uuid.uuid4().hex}==="
 
-    for msg in reversed(messages):
-        if msg.get("type") != "assistant":
+
+def completion_instructions(marker: str, *, personas: bool) -> str:
+    condition = (
+        "every persona subagent has reported and the list above is consolidated"
+        if personas
+        else "the review above is complete"
+    )
+    no_findings = (
+        "- If there is no finding at all, the list is the single line `- [x] No findings.`\n"
+        if personas
+        else ""
+    )
+    return f"""
+
+**Closing the report (required):**
+{no_findings}- After the report, end your final message with this line, alone and exactly as written:
+
+{marker}
+
+- Write that line only once {condition}. Never put it in a progress note: \
+a report without it is discarded, and so is one that ends with anything else."""
+
+
+def _subagent_statuses(messages: list) -> list[tuple[bool, str]]:
+    """Return ``(is_persona, final status)`` of every subagent the lead started.
+
+    A subagent with no notification is still ``running``. The CLI marks the ones
+    it terminated ``stopped``; it reports nothing else about a cut, and exits 0.
+    """
+    spawned = {
+        block.get("id"): PERSONA_SKILL in json.dumps(block.get("input"))
+        for msg in messages
+        if msg.get("type") == "assistant" and not msg.get("parent_tool_use_id")
+        for block in _unwrap_content_blocks(msg.get("message"))
+        if isinstance(block, dict)
+        and block.get("type") == "tool_use"
+        and block.get("name") == "Agent"
+    }
+    statuses: dict[str, str] = {}
+    for msg in messages:
+        if msg.get("type") != "system" or msg.get("tool_use_id") not in spawned:
             continue
-        message = msg.get("message", {})
-        if isinstance(message, dict):
-            blocks = [message]
-        elif isinstance(message, list):
-            blocks = message
-        else:
-            continue
-        for block in reversed(blocks):
-            if not isinstance(block, dict) or block.get("type") != "text":
-                continue
-            text = block.get("text", "").strip()
-            if text:
-                return text
-    return ""
+        if msg.get("subtype") == "task_started":
+            statuses[msg["tool_use_id"]] = "running"
+        elif msg.get("subtype") == "task_notification":
+            statuses[msg["tool_use_id"]] = msg.get("status") or "unknown"
+    # The lead may paraphrase the instruction, so a subagent that ran the persona
+    # skill itself counts too.
+    for msg in messages:
+        parent = msg.get("parent_tool_use_id")
+        if parent in spawned and msg.get("type") == "assistant":
+            spawned[parent] |= PERSONA_SKILL in json.dumps(msg.get("message"))
+    return [(spawned[tool_use_id], status) for tool_use_id, status in statuses.items()]
+
+
+def extract_finished_report(
+    messages: list, returncode: int, marker: str, *, personas: bool
+) -> str:
+    """Return the report of a review that is proven finished.
+
+    Raises ReviewIncompleteError for anything else: the caller must neither
+    publish nor triage what an unfinished run left behind.
+    """
+    if returncode:
+        raise ReviewIncompleteError(f"the review CLI exited with code {returncode}")
+
+    final = next((m for m in reversed(messages) if m.get("type") == "result"), None)
+    if final is None:
+        raise ReviewIncompleteError("the review CLI ended with no result")
+    text = str(final.get("result") or "").strip()
+    if final.get("is_error") or final.get("subtype") != "success":
+        raise ReviewIncompleteError(
+            f"the review CLI reported an error ({final.get('subtype')}): {text[:300]}"
+        )
+
+    if personas:
+        statuses = _subagent_statuses(messages)
+        cut = [s for _, s in statuses if s not in ("completed", "failed")]
+        if cut:
+            raise ReviewIncompleteError(
+                f"{len(cut)} of {len(statuses)} subagents were cut off before "
+                f"they reported ({', '.join(sorted(cut))})"
+            )
+        completed = statuses.count((True, "completed"))
+        if completed < PERSONA_COUNT:
+            raise ReviewIncompleteError(
+                f"{completed} personas finished, the review needs {PERSONA_COUNT}"
+            )
+
+    body, _, last_line = text.rpartition("\n")
+    if last_line.strip(" `*") != marker:
+        raise ReviewIncompleteError(
+            "the final message does not end with the completion marker, so it is "
+            f"not a finished report. It ends: {text[-300:]!r}"
+        )
+    body = body.strip()
+    if personas and not REPORT_LINE.search(body):
+        raise ReviewIncompleteError("the report has neither a finding nor a no-findings line")
+    if not body:
+        raise ReviewIncompleteError("the report is empty")
+    return body
+
+
+def fail_step(message: str) -> NoReturn:
+    """Fail the step with an error annotation, so the red check says why."""
+    escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(f"::error title=Review not finished::{escaped}")
+    sys.exit(1)
 
 
 def _sticky_footer() -> str:
@@ -487,7 +597,15 @@ def build_cmd(model: str) -> list[str]:
 
 
 def main():
-    prompt = build_prompt()
+    pathlib.Path(REPORT_FILE).unlink(missing_ok=True)
+    # The commit the reviewer reads. The verdict is submitted for this commit.
+    head_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    personas = not is_renovate_pr()
+    marker = new_completion_marker()
+    prompt = build_prompt() + completion_instructions(marker, personas=personas)
 
     returncode, duration, messages = run_review_cli(
         prompt,
@@ -502,24 +620,23 @@ def main():
     github_output = os.environ.get("GITHUB_OUTPUT", "")
     if github_output:
         with open(github_output, "a") as f:
-            f.write(f"duration={duration}\n")
+            f.write(f"duration={duration}\nhead_sha={head_sha}\n")
 
-    body = _extract_review_body(messages)
-    if body:
-        repo = os.environ["GITHUB_REPOSITORY"]
-        pr_number = os.environ["PR_NUMBER"]
-        try:
-            _post_sticky_comment(repo, pr_number, STICKY_MARKER, body)
-        except subprocess.CalledProcessError as e:
-            print(f"Failed to post sticky comment: {e}", file=sys.stderr)
-    else:
-        # Fail hard: a run with no extractable review body must not report
-        # success, or the verdict step would triage a stale sticky comment
-        # from a previous run into a fresh approval.
-        print("No review body extracted; failing the review step", file=sys.stderr)
-        sys.exit(returncode or 1)
+    # Fail hard on anything but a finished review: the verdict step must have
+    # nothing to triage, and the sticky comment keeps the last finished report.
+    try:
+        body = extract_finished_report(messages, returncode, marker, personas=personas)
+    except ReviewIncompleteError as e:
+        fail_step(f"No verdict for {head_sha[:10]}: {e}")
 
-    sys.exit(returncode)
+    try:
+        _post_sticky_comment(
+            os.environ["GITHUB_REPOSITORY"], os.environ["PR_NUMBER"], STICKY_MARKER, body
+        )
+    except subprocess.CalledProcessError as e:
+        fail_step(f"No verdict for {head_sha[:10]}: the report could not be posted ({e.returncode})")
+
+    pathlib.Path(REPORT_FILE).write_text(body)
 
 
 if __name__ == "__main__":

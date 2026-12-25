@@ -18,6 +18,12 @@ import time
 DEFAULT_MAX_RESULT_CHARS = 2000
 DEFAULT_MAX_PARAM_CHARS = 500
 
+# The finished report, handed from run_review.py to run_verdict.py. It exists
+# only when this run proved its review finished, so the verdict never triages
+# another run's report or a PR comment somebody else wrote. RUNNER_TEMP belongs
+# to one job, so jobs that share a host do not share the file.
+REPORT_FILE = os.path.join(os.environ.get("RUNNER_TEMP") or "/tmp", "bf-review-report.md")
+
 
 # ---------------------------------------------------------------------------
 # Command building
