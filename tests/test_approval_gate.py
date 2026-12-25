@@ -186,6 +186,16 @@ class TestUnfinishedReviewIsNotApproved:
         out = run_action(persona(1) + persona(2) + helper + result(f"{NO_FINDINGS}\n@MARKER@"))
         assert_refused(out, "2 personas finished")
 
+    def test_cut_helper_agent_refuses_too(self, run_action):
+        helper = persona(4, "stopped", prompt="Look up the callers of f().")
+        out = run_action(THREE_DONE + helper + result(f"{NO_FINDINGS}\n@MARKER@"))
+        assert_refused(out, "1 of 4 subagents")
+
+    def test_a_person_named_like_renovate_gets_the_full_review(self, run_action):
+        """The dependency path needs no persona, so only a bot account may take it."""
+        out = run_action(result("Compatible\n@MARKER@"), author="renovate-fan")
+        assert_refused(out, "0 personas finished")
+
     def test_persona_known_by_the_skill_it_runs(self, run_action):
         """The lead may paraphrase the instruction; the persona still runs the skill."""
         third = persona(3, prompt="You are the security expert.")

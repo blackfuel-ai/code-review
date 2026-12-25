@@ -54,7 +54,7 @@ Pin to `@v1` for the latest stable release, or to a commit SHA for fully reprodu
 2. **Personas** — spawns three expert subagents (e.g. security, performance, API design) on top of a senior-architect base prompt, consolidates their findings.
 3. **Sticky comment** — posts (or updates) one review comment per PR with a checkbox-formatted finding list. Re-runs PATCH the same comment instead of stacking.
 4. **Reviewer notes** — humans can `@<reviewer-handle>` in PR comments to leave advisory notes that get fed into the next review pass (advisory only — they cannot override findings).
-5. **Renovate-aware** — detects Renovate-authored PRs and switches to a release-notes / breaking-change analysis prompt instead.
+5. **Renovate-aware** — detects PRs opened by a Renovate app (a `[bot]` login) and switches to a release-notes / breaking-change analysis prompt instead.
 6. **Verdict triage** — a separate step reads the finished report and decides whether unfixed findings are production-critical enough to block the merge.
 
 ## Inputs

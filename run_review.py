@@ -374,7 +374,13 @@ def _fetch_previous_sticky(repo: str, pr_number: str, marker: str) -> str:
 
 
 def is_renovate_pr() -> bool:
-    return "renovate" in os.environ["PR_AUTHOR"].lower()
+    """Whether a Renovate bot opened the pull request.
+
+    That path needs no persona, so a login that merely contains the name must not
+    take it. GitHub reserves the ``[bot]`` suffix for apps.
+    """
+    author = os.environ["PR_AUTHOR"].lower()
+    return "renovate" in author and author.endswith("[bot]")
 
 
 def build_prompt() -> str:
